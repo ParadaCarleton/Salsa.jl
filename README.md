@@ -72,6 +72,9 @@ Inputs keep their saved values until set again. A lazy input runs its callback
 again on its first lookup after a load; a result equal to the saved value keeps
 dependents valid. A save to a path replaces the file atomically.
 
+Saved values pile up for keys that later runs never reach. Call `Salsa.sweep!(rt)` after a
+run's lookups and before `save`: it drops every derived value that the run did not verify.
+
 ### Lazy Inputs
 
 By default, accessing an input that hasn't been set throws an error. With **lazy inputs**, you can provide a callback function that computes the value on-demand the first time it is accessed. This is useful for inputs backed by external data sources (files, databases, etc.) where you want values to be loaded only when needed.

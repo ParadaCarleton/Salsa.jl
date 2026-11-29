@@ -4,6 +4,7 @@ abstract type AbstractSalsaStorage end
 
 function save end
 function load end
+function sweep! end
 
 # The functions for a Salsa Storage are declared below, and should all be implemented for
 # concrete instances of AbstractSalsaStorage.

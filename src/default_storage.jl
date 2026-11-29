@@ -195,6 +195,40 @@ function Salsa.load(path::AbstractString; version::AbstractString)::Salsa.Runtim
     return open(io -> Salsa.load(io; version), path, "r")
 end
 
+"""
+    Salsa.sweep!(runtime::Runtime{EmptyContext,DefaultStorage})::Int
+
+Drop every derived value that the current revision did not verify, and every saved lazy
+input that no lookup checked since load. Return the number of dropped entries.
+
+Call it after a run's lookups and before the next input change, so `save` keeps only what
+the run reached. A sweep right after `load` or an input change drops every derived value.
+
+```julia
+Salsa.sweep!(rt)
+Salsa.save("salsa.bin", rt; version = "my-analysis 3")
+```
+"""
+function Salsa.sweep!(runtime::Salsa._TopLevelRuntime{Salsa.EmptyContext, DefaultStorage})::Int
+    storage = Salsa.storage(runtime)
+    @lock storage.lock begin
+        storage.derived_functions_active[] == 0 ||
+            error("Cannot sweep Salsa storage while derived functions are active")
+        isempty(storage.in_progress_lazy_inputs) ||
+            error("Cannot sweep Salsa storage while lazy inputs are active")
+        # A verified value verified its dependencies too, and looking up a saved lazy input
+        # removes it from this table. So no value left after the sweep reads what it drops.
+        dropped = length(storage.saved_lazy_inputs)
+        empty!(storage.saved_lazy_inputs)
+        for cache in values(storage.derived_function_maps)
+            before = length(cache)
+            filter!(((_, value),) -> value.verified_at == storage.current_revision, cache)
+            dropped += before - length(cache)
+        end
+        return dropped
+    end
+end
+
 
 function Base.show(io::IO, storage::DefaultStorage)
     current_revision = @lock storage.lock begin

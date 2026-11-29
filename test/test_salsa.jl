@@ -372,6 +372,87 @@ end
     @test doubles[] == 1
 end
 
+@testitem "DefaultStorage sweep drops what the run did not verify" begin
+    using Salsa: Runtime, @derived
+
+    @declare_input left(rt)::Int
+    @declare_input right(rt)::Int
+    runs = Dict{Symbol, Int}()
+    counted(name) = (runs[name] = get(runs, name, 0) + 1)
+    @derived parity(rt) = (counted(:parity); isodd(left(rt)))
+    @derived report(rt) = (counted(:report); parity(rt) ? "odd" : "even")
+    @derived other(rt) = (counted(:other); right(rt) + 1)
+
+    function round_trip(runtime)
+        buffer = IOBuffer()
+        Salsa.save(buffer, runtime; version = "v1")
+        return Salsa.load(seekstart(buffer); version = "v1")
+    end
+    derived_keys(runtime) = Set(keys(last(Salsa.Inspect.all_inputs_and_derived_vals(Salsa.storage(runtime)))))
+
+    original = Runtime()
+    set_left!(original, 1)
+    set_right!(original, 2)
+    @test (report(original), other(original)) == ("odd", 3)
+
+    # The run reaches `report` and `parity` only: `other` goes, and the rest keep their values.
+    restored = round_trip(original)
+    set_left!(restored, 3)
+    @test report(restored) == "odd"
+    @test runs == Dict(:parity => 2, :report => 1, :other => 1)
+    @test Salsa.sweep!(restored) == 1
+    @test derived_keys(restored) == Set([Salsa.DerivedKey{typeof(parity)}(()), Salsa.DerivedKey{typeof(report)}(())])
+    @test Salsa.sweep!(restored) == 0
+
+    # Every derived dependency of a kept value is kept.
+    for (_, (_, dependencies)) in last(Salsa.Inspect.all_inputs_and_derived_vals(Salsa.storage(restored)))
+        @test all(key -> !(key isa Salsa.DerivedKey) || key in derived_keys(restored), dependencies)
+    end
+
+    # Kept values stay valid in the next process; a dropped one computes again.
+    swept = round_trip(restored)
+    @test (report(swept), other(swept)) == ("odd", 3)
+    @test runs == Dict(:parity => 2, :report => 1, :other => 2)
+
+    # Sweep right after load drops every derived value.
+    @test Salsa.sweep!(round_trip(original)) == 3
+end
+
+@testitem "DefaultStorage sweep drops unchecked saved lazy inputs" begin
+    using Salsa: Runtime, @derived
+
+    reads = Ref(0)
+    read_source(_ctx) = (reads[] += 1; 10)
+    @declare_input source_value(rt)::Int read_source
+    @declare_input unrelated(rt)::Int
+    @derived doubled_source(rt) = 2 * source_value(rt)
+    @derived bumped(rt) = unrelated(rt) + 1
+
+    original = Runtime()
+    set_unrelated!(original, 1)
+    @test (doubled_source(original), bumped(original)) == (20, 2)
+    buffer = IOBuffer()
+    Salsa.save(buffer, original; version = "v1")
+    restored = Salsa.load(seekstart(buffer); version = "v1")
+
+    # The run never reads the lazy input: its saved value and its reader go.
+    @test bumped(restored) == 2
+    @test Salsa.sweep!(restored) == 2
+    @test reads[] == 1
+    @test doubled_source(restored) == 20
+    @test reads[] == 2
+end
+
+@testitem "DefaultStorage sweep refuses while a derived function runs" begin
+    using Salsa: Runtime, @derived, DerivedFunctionException
+
+    # A derived function that holds the top-level runtime reaches the active-function check.
+    outer = Runtime()
+    @derived sweeping(rt) = Salsa.sweep!(outer)
+    result = try sweeping(outer) catch err err end
+    @test result isa DerivedFunctionException && result.captured_exception isa ErrorException
+end
+
 ###########################
 # Simple API usage
 
