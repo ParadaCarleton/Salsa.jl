@@ -229,28 +229,147 @@ end
     Serialization.serialize(wrong_format, ("Salsa.DefaultStorage", 999, "v1"))
     seekstart(wrong_format)
     @test_throws ErrorException Salsa.load(wrong_format; version = "v1")
+
+    # Format 1 held no lazy inputs: its header is refused before its payload is read.
+    format_one = IOBuffer()
+    Serialization.serialize(format_one, ("Salsa.DefaultStorage", 1, "v1"))
+    Serialization.serialize(format_one, (0, Dict{Salsa.InputKey, Salsa._DefaultSalsaStorage.InputValue}(), Salsa._DefaultSalsaStorage.DerivedFunctionMapType()))
+    @test_throws ErrorException Salsa.load(seekstart(format_one); version = "v1")
 end
 
-@testitem "DefaultStorage save drops lazy inputs" begin
+@testitem "DefaultStorage save checks lazy inputs" begin
     using Salsa: Runtime, @derived
 
     reads = Ref(0)
     contents = Ref(10)
     read_source(_ctx) = (reads[] += 1; contents[])
     @declare_input source_value(rt)::Int read_source
-    @derived doubled_source(rt) = 2 * source_value(rt)
+    doubles = Ref(0)
+    @derived doubled_source(rt) = (doubles[] += 1; 2 * source_value(rt))
+
+    function round_trip(runtime)
+        buffer = IOBuffer()
+        Salsa.save(buffer, runtime; version = "v1")
+        return Salsa.load(seekstart(buffer); version = "v1")
+    end
 
     original = Runtime()
     @test doubled_source(original) == 20
+    @test (reads[], doubles[]) == (1, 1)
+
+    # Unchanged external data: the callback runs again, and the derived value stays valid.
+    unchanged = round_trip(original)
+    @test doubled_source(unchanged) == 20
+    @test (reads[], doubles[]) == (2, 1)
+
+    # Changed external data: the derived value follows.
+    contents[] = 11
+    changed = round_trip(original)
+    @test doubled_source(changed) == 22
+    @test (reads[], doubles[]) == (3, 2)
+
+    # A lazy input that no lookup checked is saved again, still unchecked.
+    contents[] = 10
+    resaved = round_trip(round_trip(original))
+    @test doubled_source(resaved) == 20
+    @test (reads[], doubles[]) == (4, 2)
+
+    # Setting a saved lazy input to an equal value keeps dependents valid; another value does not.
+    equal_set = round_trip(original)
+    set_source_value!(equal_set, 10)
+    @test doubled_source(equal_set) == 20
+    @test (reads[], doubles[]) == (4, 2)
+    other_set = round_trip(original)
+    set_source_value!(other_set, 12)
+    @test doubled_source(other_set) == 24
+    @test (reads[], doubles[]) == (4, 3)
+
+    # A deleted saved lazy input runs its callback as a new value.
+    deleted = round_trip(original)
+    delete_source_value!(deleted)
+    @test doubled_source(deleted) == 20
+    @test (reads[], doubles[]) == (5, 4)
+end
+
+@testitem "DefaultStorage lazy input refuses set and delete while its callback runs" begin
+    using Salsa: Runtime
+
+    gate = Channel{Int}(1)
+    started = Channel{Nothing}(1)
+    read_gated(_ctx) = (put!(started, nothing); take!(gate))
+    @declare_input gated_value(rt)::Int read_gated
+
+    runtime = Runtime()
+    lookup = @async gated_value(runtime)
+    take!(started)
+    @test_throws ErrorException set_gated_value!(runtime, 10)
+    @test_throws ErrorException delete_gated_value!(runtime)
+    put!(gate, 11)
+    @test fetch(lookup) == 11
+    @test gated_value(runtime) == 11
+end
+
+@testitem "DefaultStorage lazy input comparison that throws wakes waiters" begin
+    using Salsa: Runtime, DerivedFunctionException
+
+    struct Touchy
+        n::Int
+    end
+    Base.isequal(::Touchy, ::Touchy) = error("cannot compare")
+    gate = Channel{Int}(2)
+    started = Channel{Nothing}(2)
+    read_touchy(_ctx) = (put!(started, nothing); Touchy(take!(gate)))
+    @declare_input touchy_value(rt)::Touchy read_touchy
+
+    original = Runtime()
+    put!(gate, 1)
+    @test touchy_value(original).n == 1
+    take!(started)
     buffer = IOBuffer()
     Salsa.save(buffer, original; version = "v1")
-    seekstart(buffer)
+    restored = Salsa.load(seekstart(buffer); version = "v1")
 
-    # The external data changed between processes: the callback must run again.
-    contents[] = 11
-    restored = Salsa.load(buffer; version = "v1")
-    @test doubled_source(restored) == 22
-    @test reads[] == 2
+    lookup() = @async try touchy_value(restored) catch err err end
+    first_lookup = lookup()
+    take!(started)
+    # The second lookup waits on the first lookup's in-progress marker.
+    second_lookup = lookup()
+    sleep(0.2)
+    @test !istaskdone(second_lookup)
+    put!(gate, 1)
+    put!(gate, 1)
+    lookups = (first_lookup, second_lookup)
+    finished = timedwait(() -> all(istaskdone, lookups), 30) == :ok
+    @test finished
+    if finished
+        for result in fetch.(lookups)
+            @test result isa DerivedFunctionException && result.captured_exception isa ErrorException
+        end
+    else
+        # A lookup that never woke would block `fetch`: stop it, so the suite reports the failure.
+        foreach(task -> istaskdone(task) || schedule(task, InterruptException(); error = true), lookups)
+    end
+end
+
+@testitem "DefaultStorage rejected setter keeps saved lazy input" begin
+    using Salsa: Runtime, @derived, DerivedFunctionException
+
+    read_count(_ctx) = 10
+    @declare_input counted(rt)::Int read_count
+    doubles = Ref(0)
+    @derived doubled_count(rt) = (doubles[] += 1; 2 * counted(rt))
+
+    original = Runtime()
+    @test doubled_count(original) == 20
+    buffer = IOBuffer()
+    Salsa.save(buffer, original; version = "v1")
+    restored = Salsa.load(seekstart(buffer); version = "v1")
+
+    # A setter inside a derived function fails its active-function check and changes nothing.
+    @derived set_inside(rt) = (set_counted!(restored, 12); 0)
+    @test_throws DerivedFunctionException set_inside(restored)
+    @test doubled_count(restored) == 20
+    @test doubles[] == 1
 end
 
 ###########################

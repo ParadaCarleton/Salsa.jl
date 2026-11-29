@@ -86,14 +86,19 @@ mutable struct DefaultStorage <: AbstractSalsaStorage
     # same key can wait instead of running the callback a second time.
     in_progress_lazy_inputs::Dict{InputKey, Threads.Condition}
 
+    # Lazy inputs that `load` read back but no lookup has checked yet. They stay out of
+    # `inputs_map`, so the first lookup runs the callback; an equal result keeps the saved
+    # revision, and dependents stay valid.
+    saved_lazy_inputs::Dict{InputKey, InputValue}
+
     function DefaultStorage()
-        new(Base.ReentrantLock(), 0, InputMapType(), DerivedFunctionMapType(), Atomic{Int}(0), Dict{InputKey, Threads.Condition}())
+        new(Base.ReentrantLock(), 0, InputMapType(), DerivedFunctionMapType(), Atomic{Int}(0), Dict{InputKey, Threads.Condition}(), Dict{InputKey, InputValue}())
     end
 end
 
 const DefaultRuntime = Salsa.Runtime{Salsa.EmptyContext,DefaultStorage}
 
-const STORAGE_FORMAT_VERSION = 1
+const STORAGE_FORMAT_VERSION = 2
 const STORAGE_FORMAT_MAGIC = "Salsa.DefaultStorage"
 
 """
@@ -102,8 +107,9 @@ const STORAGE_FORMAT_MAGIC = "Salsa.DefaultStorage"
 
 Save the revision, inputs, and derived values. `version` names the code that computed
 them: change it whenever a derived function, or anything it calls, changes, since
-Salsa cannot detect a changed definition. Inputs with a lazy callback are not saved,
-so the callback runs again after loading. A path save replaces the file atomically.
+Salsa cannot detect a changed definition. After loading, a lazy input runs its callback
+again on first lookup; a result equal to the saved value keeps dependents valid. A path
+save replaces the file atomically.
 
 ```julia
 Salsa.save("salsa.bin", rt; version = "my-analysis 3")
@@ -120,12 +126,13 @@ function Salsa.save(
             error("Cannot save Salsa storage while derived functions are active")
         isempty(storage.in_progress_lazy_inputs) ||
             error("Cannot save Salsa storage while lazy inputs are active")
-        # A lazy input stands for external data, which may differ in the next process.
-        inputs = filter(storage.inputs_map) do (key, _)
-            Salsa.get_lazy_input_function(runtime, key) === nothing
-        end
+        # A lazy input stands for external data, which may differ in the next process:
+        # save it apart, so `load` checks it against its callback before reuse.
+        lazy(key) = Salsa.get_lazy_input_function(runtime, key) !== nothing
+        inputs = filter(((key, _),) -> !lazy(key), storage.inputs_map)
+        lazy_inputs = merge(storage.saved_lazy_inputs, filter(((key, _),) -> lazy(key), storage.inputs_map))
         Serialization.serialize(io, (STORAGE_FORMAT_MAGIC, STORAGE_FORMAT_VERSION, String(version)))
-        Serialization.serialize(io, (storage.current_revision, inputs, storage.derived_function_maps))
+        Serialization.serialize(io, (storage.current_revision, inputs, lazy_inputs, storage.derived_function_maps))
     end
     return nothing
 end
@@ -157,7 +164,8 @@ end
 Load a saved default runtime. Define the same input and derived functions first,
 since their types identify cached results, and pass the `version` given to `save`;
 a different version is an error. Every derived value re-verifies its dependencies
-before reuse. Inputs keep their saved values until set again.
+before reuse. Inputs keep their saved values until set again; a lazy input runs its
+callback again on first lookup.
 
 ```julia
 runtime = Salsa.load("salsa.bin"; version = "my-analysis 3")
@@ -169,14 +177,16 @@ function Salsa.load(io::IO; version::AbstractString)::Salsa.Runtime
         error("Unsupported Salsa storage format: $(repr(header))")
     header[3] == version ||
         error("Salsa storage saved by version $(repr(header[3])), not $(repr(version))")
-    revision, inputs, derived = Serialization.deserialize(io)
+    revision, inputs, lazy_inputs, derived = Serialization.deserialize(io)
     revision isa Int64 && revision >= 0 || error("Invalid Salsa storage revision")
     inputs isa Dict{InputKey, InputValue} || error("Invalid Salsa inputs map")
+    lazy_inputs isa Dict{InputKey, InputValue} || error("Invalid Salsa lazy inputs map")
     derived isa DerivedFunctionMapType || error("Invalid Salsa derived maps")
     storage = DefaultStorage()
     # A new revision makes every derived value check its dependencies before reuse.
     storage.current_revision = revision + 1
     storage.inputs_map = inputs
+    storage.saved_lazy_inputs = lazy_inputs
     storage.derived_function_maps = derived
     return Salsa.Runtime(storage)
 end
@@ -559,13 +569,23 @@ function Salsa._memoized_lookup_internal(
 
             # Re-acquire the lock to store the result and clean up.
             lock(storage.lock)
-            # We intentionally do NOT bump current_revision here. A lazy input
-            # materializing for the first time is not a "change" — it is the initial
-            # value at the current revision. Bumping would force all derived functions
-            # to re-verify unnecessarily.
-            cache[key] = new_val
-            notify(sentinel)
-            delete!(storage.in_progress_lazy_inputs, key)
+            try
+                # We intentionally do NOT bump current_revision here. A lazy input
+                # materializing for the first time is not a "change" — it is the initial
+                # value at the current revision. Bumping would force all derived functions
+                # to re-verify unnecessarily.
+                # A saved value equal to the callback result keeps its revision: dependents stay valid.
+                saved = get(storage.saved_lazy_inputs, key, nothing)
+                if saved !== nothing && _value_isequal_to_cached(saved, new_val.value)
+                    new_val = saved
+                end
+                delete!(storage.saved_lazy_inputs, key)
+                cache[key] = new_val
+            finally
+                # A throwing comparison must still wake waiting threads.
+                notify(sentinel)
+                delete!(storage.in_progress_lazy_inputs, key)
+            end
             return new_val
         end
     finally
@@ -582,6 +602,17 @@ function Salsa.set_input!(
 
     @lock storage.lock begin
         cache = get_map_for_key(storage, key)
+        # The running callback would overwrite this value without a new revision.
+        haskey(storage.in_progress_lazy_inputs, key) &&
+            error("Cannot set input $key while its lazy callback runs")
+
+        # A saved lazy value becomes current when set to an equal value.
+        saved = get(storage.saved_lazy_inputs, key, nothing)
+        if saved !== nothing && !haskey(cache, key) && _value_isequal_to_cached(saved, value)
+            delete!(storage.saved_lazy_inputs, key)
+            cache[key] = saved
+            return
+        end
 
         if haskey(cache, key) && _value_isequal_to_cached(cache[key], value)
             # Early Exit Optimization Part 1: Don't dirty anything if setting exactly the
@@ -594,6 +625,7 @@ function Salsa.set_input!(
         @assert storage.derived_functions_active[] == 0
 
         @dbg_log_trace @info "Setting input $key => $value"
+        delete!(storage.saved_lazy_inputs, key)
         storage.current_revision += 1
 
         cache[key] = InputValue(value, storage.current_revision)
@@ -621,9 +653,13 @@ function Salsa.delete_input!(
         # It is an error to modify any inputs while derived functions are active, even
         # concurrently on other threads.
         @assert storage.derived_functions_active[] == 0
+        # The running callback would store its value after this delete.
+        haskey(storage.in_progress_lazy_inputs, key) &&
+            error("Cannot delete input $key while its lazy callback runs")
 
         storage.current_revision += 1
         delete!(cache, key)
+        delete!(storage.saved_lazy_inputs, key)
         return nothing
     end
 end
