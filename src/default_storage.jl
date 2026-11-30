@@ -398,6 +398,13 @@ function Salsa._memoized_lookup_internal(
                 empty!(trace.ordered_deps)
                 try
                     v = Salsa.TraceLogging.@trace string(_derived_func_name(key)) NamedTuple{Salsa._derived_arg_names(key)}(key.args) user_func(runtime, key.args...)
+                catch
+                    # The old value now lists only the dependencies read before the throw, so
+                    # it could verify against them and serve a stale result. Drop it.
+                    @lock storage.lock begin
+                        get(cache, args, nothing) === existing_value && delete!(cache, args)
+                    end
+                    rethrow()
                 finally
                     # Swap back the dependency vectors so the vector isn't modified by
                     # future traces.

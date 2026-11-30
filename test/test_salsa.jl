@@ -418,6 +418,30 @@ end
     @test Salsa.sweep!(round_trip(original)) == 3
 end
 
+@testitem "DefaultStorage derived function that throws keeps no stale value" begin
+    using Salsa: Runtime, @derived
+
+    @declare_input stale_first(rt)::Int
+    @declare_input stale_second(rt)::Int
+    fail = Ref(false)
+    # Throw after reading `stale_first` only: the old value read `stale_second` too.
+    @derived function stale_sum(rt)
+        first = stale_first(rt)
+        fail[] && error("transient failure")
+        return first + stale_second(rt)
+    end
+
+    rt = Runtime()
+    set_stale_first!(rt, 1)
+    set_stale_second!(rt, 10)
+    @test stale_sum(rt) == 11
+    set_stale_second!(rt, 20)
+    fail[] = true
+    @test_throws Salsa.DerivedFunctionException stale_sum(rt)
+    fail[] = false
+    @test stale_sum(rt) == 21
+end
+
 @testitem "DefaultStorage save and load with a context" begin
     using Salsa: Runtime, @derived
 
