@@ -68,6 +68,7 @@ values. Salsa cannot detect a changed definition, so change `version` whenever a
 derived function or anything it calls changes; `load` rejects another version.
 
 After a load, every derived value re-verifies its dependencies before reuse.
+A save leaves out the runtime's context; pass one to `load` with `context = ...`.
 Inputs keep their saved values until set again. A lazy input runs its callback
 again on its first lookup after a load; a result equal to the saved value keeps
 dependents valid. A save to a path replaces the file atomically.

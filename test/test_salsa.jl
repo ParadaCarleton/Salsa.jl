@@ -418,6 +418,31 @@ end
     @test Salsa.sweep!(round_trip(original)) == 3
 end
 
+@testitem "DefaultStorage save and load with a context" begin
+    using Salsa: Runtime, @derived
+
+    struct Scale
+        factor::Int
+    end
+    @declare_input scaled_base(rt)::Int
+    runs = Ref(0)
+    # The context feeds the value without an input, so a cached value keeps the old factor.
+    @derived scaled(rt) = (runs[] += 1; Salsa.context(rt).factor * scaled_base(rt))
+
+    original = Runtime{Scale}(Scale(2))
+    set_scaled_base!(original, 5)
+    @test scaled(original) == 10
+    @test Salsa.sweep!(original) == 0
+    buffer = IOBuffer()
+    Salsa.save(buffer, original; version = "v1")
+
+    restored = Salsa.load(seekstart(buffer); version = "v1", context = Scale(3))
+    @test restored isa Runtime{Scale, Salsa.DefaultStorage}
+    @test Salsa.context(restored) == Scale(3)
+    @test (scaled(restored), runs[]) == (10, 1)
+    @test Salsa.load(seekstart(buffer); version = "v1") isa Runtime{Salsa.EmptyContext, Salsa.DefaultStorage}
+end
+
 @testitem "DefaultStorage sweep drops unchecked saved lazy inputs" begin
     using Salsa: Runtime, @derived
 

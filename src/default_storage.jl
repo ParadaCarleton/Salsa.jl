@@ -102,10 +102,11 @@ const STORAGE_FORMAT_VERSION = 2
 const STORAGE_FORMAT_MAGIC = "Salsa.DefaultStorage"
 
 """
-    Salsa.save(io::IO, runtime::Runtime{EmptyContext,DefaultStorage}; version::AbstractString)
-    Salsa.save(path::AbstractString, runtime::Runtime{EmptyContext,DefaultStorage}; version::AbstractString)
+    Salsa.save(io::IO, runtime::Runtime{<:Any,DefaultStorage}; version::AbstractString)
+    Salsa.save(path::AbstractString, runtime::Runtime{<:Any,DefaultStorage}; version::AbstractString)
 
-Save the revision, inputs, and derived values. `version` names the code that computed
+Save the revision, inputs, and derived values; the context stays out, since it holds
+per-runtime data that does not affect invalidation. `version` names the code that computed
 them: change it whenever a derived function, or anything it calls, changes, since
 Salsa cannot detect a changed definition. After loading, a lazy input runs its callback
 again on first lookup; a result equal to the saved value keeps dependents valid. A path
@@ -117,7 +118,7 @@ Salsa.save("salsa.bin", rt; version = "my-analysis 3")
 """
 function Salsa.save(
     io::IO,
-    runtime::Salsa._TopLevelRuntime{Salsa.EmptyContext, DefaultStorage};
+    runtime::Salsa._TopLevelRuntime{<:Any, DefaultStorage};
     version::AbstractString,
 )
     storage = Salsa.storage(runtime)
@@ -139,7 +140,7 @@ end
 
 function Salsa.save(
     path::AbstractString,
-    runtime::Salsa._TopLevelRuntime{Salsa.EmptyContext, DefaultStorage};
+    runtime::Salsa._TopLevelRuntime{<:Any, DefaultStorage};
     version::AbstractString,
 )
     isdir(path) && error("Cannot save Salsa storage over the directory $(repr(path))")
@@ -158,10 +159,10 @@ function Salsa.save(
 end
 
 """
-    Salsa.load(io::IO; version::AbstractString)::Runtime
-    Salsa.load(path::AbstractString; version::AbstractString)::Runtime
+    Salsa.load(io::IO; version::AbstractString, context = EmptyContext())::Runtime
+    Salsa.load(path::AbstractString; version::AbstractString, context = EmptyContext())::Runtime
 
-Load a saved default runtime. Define the same input and derived functions first,
+Load a saved default runtime with `context`. Define the same input and derived functions first,
 since their types identify cached results, and pass the `version` given to `save`;
 a different version is an error. Every derived value re-verifies its dependencies
 before reuse. Inputs keep their saved values until set again; a lazy input runs its
@@ -171,7 +172,7 @@ callback again on first lookup.
 runtime = Salsa.load("salsa.bin"; version = "my-analysis 3")
 ```
 """
-function Salsa.load(io::IO; version::AbstractString)::Salsa.Runtime
+function Salsa.load(io::IO; version::AbstractString, context = Salsa.EmptyContext())::Salsa.Runtime
     header = Serialization.deserialize(io)
     header isa Tuple{String, Int, String} && header[1:2] == (STORAGE_FORMAT_MAGIC, STORAGE_FORMAT_VERSION) ||
         error("Unsupported Salsa storage format: $(repr(header))")
@@ -188,15 +189,15 @@ function Salsa.load(io::IO; version::AbstractString)::Salsa.Runtime
     storage.inputs_map = inputs
     storage.saved_lazy_inputs = lazy_inputs
     storage.derived_function_maps = derived
-    return Salsa.Runtime(storage)
+    return Salsa.Runtime{typeof(context), DefaultStorage}(context, storage)
 end
 
-function Salsa.load(path::AbstractString; version::AbstractString)::Salsa.Runtime
-    return open(io -> Salsa.load(io; version), path, "r")
+function Salsa.load(path::AbstractString; version::AbstractString, context = Salsa.EmptyContext())::Salsa.Runtime
+    return open(io -> Salsa.load(io; version, context), path, "r")
 end
 
 """
-    Salsa.sweep!(runtime::Runtime{EmptyContext,DefaultStorage})::Int
+    Salsa.sweep!(runtime::Runtime{<:Any,DefaultStorage})::Int
 
 Drop every derived value that the current revision did not verify, and every saved lazy
 input that no lookup checked since load. Return the number of dropped entries.
@@ -209,7 +210,7 @@ Salsa.sweep!(rt)
 Salsa.save("salsa.bin", rt; version = "my-analysis 3")
 ```
 """
-function Salsa.sweep!(runtime::Salsa._TopLevelRuntime{Salsa.EmptyContext, DefaultStorage})::Int
+function Salsa.sweep!(runtime::Salsa._TopLevelRuntime{<:Any, DefaultStorage})::Int
     storage = Salsa.storage(runtime)
     @lock storage.lock begin
         storage.derived_functions_active[] == 0 ||
