@@ -231,6 +231,38 @@ function Salsa.sweep!(runtime::Salsa._TopLevelRuntime{<:Any, DefaultStorage})::I
 end
 
 
+"""
+    Salsa.valid_value(f, runtime::Runtime{<:Any,DefaultStorage}, args...)::Union{Nothing,Some}
+
+`Some(value)` when derived function `f` holds a value for `args` that is still valid at the
+current revision, else `nothing`. `f` never runs here, but the check can recompute the derived
+values that `f` read. A valid value counts as verified, so `sweep!` keeps it.
+
+Use it when the caller computes misses in bulk, such as on many threads, and then hands each
+result to `f` (for example through the context).
+"""
+function Salsa.valid_value(f::Function, runtime::Salsa._TopLevelRuntime{<:Any, DefaultStorage}, args...)::Union{Nothing, Some}
+    key = DerivedKey{typeof(f)}(args)
+    applicable(Salsa.get_user_function, runtime, key) ||
+        throw(ArgumentError("$f is not a derived function of this runtime for arguments $(typeof(args))"))
+    storage = Salsa.storage(runtime)
+    # Active count keeps `current_revision` fixed while dependencies verify (see `set_input!`).
+    atomic_add!(storage.derived_functions_active, 1)
+    try
+        existing = @lock storage.lock begin
+            map = get(storage.derived_function_maps, typeof(key), nothing)
+            map === nothing ? nothing : _probe_derived(map, key)
+        end
+        existing === nothing && return nothing
+        existing.verified_at == storage.current_revision && return Some(existing.value)
+        still_valid(runtime, existing) || return nothing
+        existing.verified_at = storage.current_revision
+        return Some(existing.value)
+    finally
+        atomic_sub!(storage.derived_functions_active, 1)
+    end
+end
+
 function Base.show(io::IO, storage::DefaultStorage)
     current_revision = @lock storage.lock begin
         storage.current_revision

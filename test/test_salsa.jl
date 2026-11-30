@@ -442,6 +442,45 @@ end
     @test stale_sum(rt) == 21
 end
 
+@testitem "DefaultStorage valid_value reads a valid value without running the function" begin
+    using Salsa: Runtime, @derived
+
+    @declare_input peeked_left(rt)::Int
+    @declare_input peeked_right(rt)::Int
+    runs = Dict{Symbol, Int}()
+    counted(name) = (runs[name] = get(runs, name, 0) + 1)
+    @derived peeked_parity(rt) = (counted(:parity); isodd(peeked_left(rt)))
+    @derived peeked_sum(rt, offset) = (counted(:sum); peeked_parity(rt) + peeked_right(rt) + offset)
+    plain(rt) = 1
+
+    rt = Runtime()
+    @test_throws ArgumentError Salsa.valid_value(plain, rt)
+    set_peeked_left!(rt, 1)
+    set_peeked_right!(rt, 10)
+    @test Salsa.valid_value(peeked_sum, rt, 0) === nothing
+    @test isempty(runs)
+    @test peeked_sum(rt, 0) == 11
+    @test Salsa.valid_value(peeked_sum, rt, 0) == Some(11)
+    @test Salsa.valid_value(peeked_sum, rt, 1) === nothing
+
+    # Parity recomputes to an equal value, so the sum stays valid and never runs.
+    set_peeked_left!(rt, 3)
+    @test Salsa.valid_value(peeked_sum, rt, 0) == Some(11)
+    @test runs == Dict(:parity => 2, :sum => 1)
+    @test Salsa.sweep!(rt) == 0
+
+    set_peeked_right!(rt, 20)
+    @test Salsa.valid_value(peeked_sum, rt, 0) === nothing
+    @test runs == Dict(:parity => 2, :sum => 1)
+    @test peeked_sum(rt, 0) == 21
+    @test Salsa.valid_value(peeked_sum, rt, 0) == Some(21)
+
+    # A value that the run did not verify goes at sweep.
+    set_peeked_right!(rt, 30)
+    @test Salsa.valid_value(peeked_sum, rt, 0) === nothing
+    @test Salsa.sweep!(rt) == 1
+end
+
 @testitem "DefaultStorage save and load with a context" begin
     using Salsa: Runtime, @derived
 

@@ -76,6 +76,9 @@ dependents valid. A save to a path replaces the file atomically.
 Saved values pile up for keys that later runs never reach. Call `Salsa.sweep!(rt)` after a
 run's lookups and before `save`: it drops every derived value that the run did not verify.
 
+`Salsa.valid_value(f, rt, args...)` returns `Some(value)` when the saved value of `f` is still
+valid, else `nothing`, and never runs `f`. Use it to find misses first and compute them in bulk.
+
 ### Lazy Inputs
 
 By default, accessing an input that hasn't been set throws an error. With **lazy inputs**, you can provide a callback function that computes the value on-demand the first time it is accessed. This is useful for inputs backed by external data sources (files, databases, etc.) where you want values to be loaded only when needed.
