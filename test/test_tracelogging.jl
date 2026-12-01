@@ -99,7 +99,15 @@ end
         TraceLogging.@trace "b" NamedTuple() nothing
     end
     @test recv.spans[1].span_id != recv.spans[2].span_id
+    @test recv.spans[1].trace_id != recv.spans[2].trace_id
     @test all(span -> span.span_id != 0 && span.trace_id != 0, recv.spans)
+
+    # `__init__` reseeded the generator away from its precompile-time state.
+    @test (@lock TraceLogging.ID_RNG copy(TraceLogging.ID_RNG[])) != Random.Xoshiro(0)
+
+    # Tasks on several threads draw distinct ids from the locked generator.
+    ids = fetch.([Threads.@spawn [TraceLogging._new_span_id() for _ in 1:1000] for _ in 1:8])
+    @test allunique(reduce(vcat, ids))
 end
 
 @testitem "TraceLogging function form with lazy attributes thunk" setup=[TraceLoggingSetup] begin
