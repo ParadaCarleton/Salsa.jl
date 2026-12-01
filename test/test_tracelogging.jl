@@ -102,8 +102,13 @@ end
     @test recv.spans[1].trace_id != recv.spans[2].trace_id
     @test all(span -> span.span_id != 0 && span.trace_id != 0, recv.spans)
 
-    # `__init__` reseeded the generator away from its precompile-time state.
-    @test (@lock TraceLogging.ID_RNG copy(TraceLogging.ID_RNG[])) != Random.Xoshiro(0)
+    # `__init__` seeds the generator from system entropy: away from its precompile-time state, and anew each call.
+    state() = @lock TraceLogging.ID_RNG copy(TraceLogging.ID_RNG[])
+    @lock TraceLogging.ID_RNG copy!(TraceLogging.ID_RNG[], Random.Xoshiro(0))
+    TraceLogging.__init__()
+    seeded = state()
+    TraceLogging.__init__()
+    @test seeded != Random.Xoshiro(0) && state() != seeded
 
     # Tasks on several threads draw distinct ids from the locked generator.
     ids = fetch.([Threads.@spawn [TraceLogging._new_span_id() for _ in 1:1000] for _ in 1:8])
