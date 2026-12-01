@@ -1,6 +1,7 @@
 module TraceLogging
 
 using Logging: Logging
+using Random: Random, Xoshiro
 
 export trace, @trace, TraceSpan, AbstractTraceReceiver,
     receive_span, receive_log, is_tracing_active, with_tracing, TraceContextLogger,
@@ -20,26 +21,30 @@ const TRACE_RECEIVER = Base.ScopedValues.ScopedValue{Union{Nothing,Any}}(nothing
 const CURRENT_SPAN_ID = Base.ScopedValues.ScopedValue{Union{Nothing,UInt64}}(nothing)
 const TRACE_ID = Base.ScopedValues.ScopedValue{Union{Nothing,UInt128}}(nothing)
 
-# Generate a fresh, non-zero OpenTelemetry-compatible span id (64 bits). `rand` uses the
-# task-local RNG, so this is safe to call concurrently from multiple tasks/threads. The
-# OpenTelemetry spec forbids an all-zero id; the guard's retry probability is ~2^-64.
-@inline function _new_span_id()
-    id = rand(UInt64)
-    while id == 0
-        id = rand(UInt64)
+# Trace and span ids draw from this generator, never from the task-local RNG, so tracing
+# leaves the random stream of traced code unchanged. `__init__` seeds it from system
+# entropy in each process, so ids of separate processes differ.
+const ID_RNG = Base.Lockable(Xoshiro(0))
+
+__init__() = @lock ID_RNG copy!(ID_RNG[], Xoshiro())
+
+# Generate a fresh, non-zero id of type `T` from `ID_RNG`. The OpenTelemetry spec forbids an
+# all-zero id; the guard's retry probability is ~2^-64.
+function _new_id(::Type{T})::T where {T<:Unsigned}
+    @lock ID_RNG begin
+        id = rand(ID_RNG[], T)
+        while id == 0
+            id = rand(ID_RNG[], T)
+        end
+        return id
     end
-    return id
 end
 
-# Generate a fresh, non-zero OpenTelemetry-compatible trace id (128 bits). See
-# [`_new_span_id`](@ref) for the task-local RNG and non-zero guarantees.
-@inline function _new_trace_id()
-    id = rand(UInt128)
-    while id == 0
-        id = rand(UInt128)
-    end
-    return id
-end
+# Generate a fresh, non-zero OpenTelemetry-compatible span id (64 bits).
+_new_span_id() = _new_id(UInt64)
+
+# Generate a fresh, non-zero OpenTelemetry-compatible trace id (128 bits).
+_new_trace_id() = _new_id(UInt128)
 
 """
     format_span_id(id::UInt64) -> String

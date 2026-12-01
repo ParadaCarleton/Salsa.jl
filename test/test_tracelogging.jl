@@ -79,6 +79,29 @@ end
     @test inner.attributes === nothing
 end
 
+@testitem "TraceLogging ids leave task-local RNG unchanged" setup=[TraceLoggingSetup] begin
+    using .TraceLoggingSetup: TraceLogging, RecordingReceiver
+    using Random: Random
+
+    # Seeded traced code draws the same numbers with tracing on as with tracing off.
+    draws(traced::Bool) = begin
+        Random.seed!(7)
+        body() = TraceLogging.@trace "draw" NamedTuple() rand(UInt64)
+        first_draw = traced ? TraceLogging.with_tracing(body, RecordingReceiver()) : body()
+        return first_draw, rand(UInt64)
+    end
+    @test draws(true) == draws(false)
+
+    # Ids stay fresh and non-zero.
+    recv = RecordingReceiver()
+    TraceLogging.with_tracing(recv) do
+        TraceLogging.@trace "a" NamedTuple() nothing
+        TraceLogging.@trace "b" NamedTuple() nothing
+    end
+    @test recv.spans[1].span_id != recv.spans[2].span_id
+    @test all(span -> span.span_id != 0 && span.trace_id != 0, recv.spans)
+end
+
 @testitem "TraceLogging function form with lazy attributes thunk" setup=[TraceLoggingSetup] begin
     using .TraceLoggingSetup: TraceLogging, RecordingReceiver
 
