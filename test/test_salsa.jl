@@ -100,6 +100,23 @@ end
     @test timesed(s, 2,2) === 12
 end
 
+@testitem "derived wrapper asserts and calls lookup through barrier" setup=[SalsaSetup] begin
+    using .SalsaSetup: new_test_rt, foofunc
+    using Salsa: Runtime
+
+    # A `convert(T, ::Any)` call would let later `convert` methods invalidate the visible function.
+    code = only(code_lowered(foofunc, Tuple{Runtime, Int, Vector{Int}})).code
+    @test !any(statement -> Meta.isexpr(statement, :call) && statement.args[1] == GlobalRef(Base, :convert), code)
+    @test foofunc(new_test_rt(), 1, [2, 3]) == 7
+    # Backedge to lookup would let any new `hash` method invalidate wrapper and its callers.
+    lookup(edge) = (instance = edge isa Core.CodeInstance ? edge.def : edge;
+        instance isa Core.MethodInstance && instance.def isa Method && instance.def.name === :memoized_lookup_unwrapped)
+    edges = Any[edge for instance in Base.specializations(only(methods(foofunc))) if isdefined(instance, :cache) for edge in instance.cache.edges]
+    @test !isempty(edges)
+    @test !any(lookup, edges)
+    @test only(Base.return_types(foofunc, Tuple{Runtime, Int, Vector{Int}})) === Int
+end
+
 @testitem "Early Exit Optimization" setup=[SalsaSetup] begin
     using .SalsaSetup: new_test_rt
 

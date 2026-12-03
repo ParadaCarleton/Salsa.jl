@@ -89,8 +89,9 @@ macro declare_input(e::Expr, opt_args...)
     # (Use type of function, not obj, because closures are not isbits)
     input_key_t = InputKey{typeof(getter_f),TT}
     dependency_key_expr = :($input_key_t(($(argnames[2:end]...),)))
+    # Barrier: lookup hashes abstract keys, so any new `hash` method invalidates it; callers stay compiled.
     getter_body = quote
-        $memoized_lookup_unwrapped($runtime_arg, $dependency_key_expr)::$value_t
+        $Base.inferencebarrier($memoized_lookup_unwrapped)($runtime_arg, $dependency_key_expr)::$value_t
     end
 
     setter_body = quote
