@@ -98,7 +98,8 @@ macro derived(f)
     # Construct the originally named, visible function
     dict[:name] = fname
     dict[:args] = fullargs
-    lookup = :($memoized_lookup_unwrapped($(argnames[1]), key))
+    # Barrier: lookup hashes abstract keys, so any new `hash` method invalidates it; callers stay compiled.
+    lookup = :($Base.inferencebarrier($memoized_lookup_unwrapped)($(argnames[1]), key))
     # Cached value passed the user function's return annotation already. Assert it: a `convert(T, ::Any)` call here
     # would let any package that later adds a `convert` method invalidate this function and its callers.
     returned = haskey(dict, :rtype) ? :($lookup::$(pop!(dict, :rtype))) : lookup
