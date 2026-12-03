@@ -98,6 +98,10 @@ macro derived(f)
     # Construct the originally named, visible function
     dict[:name] = fname
     dict[:args] = fullargs
+    lookup = :($memoized_lookup_unwrapped($(argnames[1]), key))
+    # Cached value passed the user function's return annotation already. Assert it: a `convert(T, ::Any)` call here
+    # would let any package that later adds a `convert` method invalidate this function and its callers.
+    returned = haskey(dict, :rtype) ? :($lookup::$(pop!(dict, :rtype))) : lookup
     dict[:body] = quote
         args = ($(argnames[2:end]...),)
         key = $DerivedKey{typeof($fname)}(args)
@@ -106,7 +110,7 @@ macro derived(f)
         # because the compiler is hanging, taking >1 hour in Delve.
         # TODO: File an issue about this. This shouldn't be happening!
         #RT = $(Core.Compiler.return_type)($userfname, typeof(($(argnames[1]), args...)))
-        $memoized_lookup_unwrapped($(argnames[1]), key) #::RT
+        $returned
     end
     visible_func = MacroTools.combinedef(dict)
 

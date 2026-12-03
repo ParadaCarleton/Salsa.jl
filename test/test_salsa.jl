@@ -100,6 +100,16 @@ end
     @test timesed(s, 2,2) === 12
 end
 
+@testitem "return annotation asserts cached value" setup=[SalsaSetup] begin
+    using .SalsaSetup: new_test_rt, foofunc
+    using Salsa: Runtime
+
+    # A `convert(T, ::Any)` call would let later `convert` methods invalidate the visible function.
+    code = only(code_lowered(foofunc, Tuple{Runtime, Int, Vector{Int}})).code
+    @test !any(statement -> Meta.isexpr(statement, :call) && statement.args[1] == GlobalRef(Base, :convert), code)
+    @test foofunc(new_test_rt(), 1, [2, 3]) == 7
+end
+
 @testitem "Early Exit Optimization" setup=[SalsaSetup] begin
     using .SalsaSetup: new_test_rt
 
